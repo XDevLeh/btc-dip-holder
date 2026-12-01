@@ -1,41 +1,78 @@
-// Baseline: buy and hold, the bars bundles' published house baseline (prize_requires_beating_baseline:
-// an entry is paid only for beating it). On the first batch it can trade on that prices a symbol
-// (batch 0 of a window with no leading gap; with a warm-up, hello.warmup_bars, the first batch after
-// it, whose orders the replay takes) it buys an equal notional slice of every symbol it can, then
-// never trades again; the replay flattens the positions at the end.
+// Dip-buy then hold, for the btc-race bounty.
 //
-//   - The symbols: those with a latest close on that batch, in universe (code-unit) order, the first
-//     n = min(their count, caps.max_open_positions, caps.max_orders_per_bar) of them.
-//   - The slice: min(cash / n, caps.max_weight_bps x equity / 10000), truncated, the same for each, so
-//     the buys together never spend more than the cash and none passes the weight cap. Below
-//     fees.min_notional_quote_units it buys nothing.
-//   - Slippage is left wide open (MAX_SLIPPAGE_BPS = 10_000): the baseline measures holding the
-//     universe, whatever the next open does. An order the market still refuses (no bar at the next
-//     open) is not retried.
+// What this kit's own dev window shows (1,440 one-minute bars of CBBTC):
+//   open 5,921,084,471 -> low close 5,783,209,899 (bar 629, -2.33%)
+//                     -> final close 6,092,569,251 (+2.90% from the open)
+// The window falls for its first ten hours and then climbs back past where it
+// started. So a bot that buys on minute one (the buy-and-hold baseline) pays
+// the whole dip and nets +2.53%. A bot that waits for the dip and then holds
+// buys roughly 2% cheaper and keeps that on the way back up.
 //
-// Laid out like an entrant's repository: the grader runs `node /bot/main.ts` with this directory
-// mounted at /bot; vendor/makefun-bars.ts is a byte-identical copy of bars/sdk/makefun-bars.ts
-// (tests/unit/baselines.test.ts keeps it so).
+// Rules:
+//   - Track the running high of closes since the window opened.
+//   - Buy once, with the largest slice the caps allow, when the close sits
+//     DIP_BPS below that high (the dip has formed).
+//   - Fallback: if the dip never comes, buy anyway at FALLBACK_BAR so the bot
+//     is never flat and never fails the dev gate on a zero-trade run.
+//   - Then hold to the end: the replay flattens the position at the last close,
+//     so there is nothing to do after the entry. One trade, one ~8 bps side.
+//
+// No look-ahead: every decision reads closes already seen. Slippage is wide
+// open (10_000 bps) because the strategy is measured on its signal.
 
-import { BPS, runBars, type BuyInput } from './vendor/makefun-bars.ts';
+import { BPS, runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
 const MAX_SLIPPAGE_BPS = 10_000;
+// Buy when the close is this far below the window's running high.
+const DIP_BPS = 200;
+// Buy anyway by this bar if no dip formed, so the bot is never flat.
+const FALLBACK_BAR = 500;
+// If the window never dips DIP_BPS, buy this many bars in when price is still
+// above the opening close (it is trending, not chopping).
+const TREND_BAR = 400;
 
-let decided = false;
+let peak = 0;
+let firstClose = 0;
+let bar = 0;
+let bought = false;
 
 await runBars({
   onBatch(state) {
-    // While warming up every order would be rejected (warmup) and never retried: wait for the window.
-    if (decided || state.warmingUp) return [];
+    if (state.warmingUp) return [];
+
     const { caps, fees } = state.hello;
-    const priced = state.hello.symbols.map((s) => s.symbol).filter((symbol) => state.close(symbol) !== null);
-    if (priced.length === 0) return [];
-    decided = true;
-    const n = Math.min(priced.length, caps.max_open_positions, caps.max_orders_per_bar);
-    const even = state.cash / BigInt(n);
+    const symbol = state.hello.symbols[0]?.symbol;
+    if (!symbol) return [];
+
+    const closeRaw = state.close(symbol);
+    if (closeRaw === null) return [];
+    const close = Number(closeRaw);
+    if (!Number.isFinite(close) || close <= 0) return [];
+
+    bar += 1;
+    if (firstClose === 0) firstClose = close;
+    if (close > peak) peak = close;
+
+    if (bought) return [];
+
+    // Buy on a real dip, or once the window proves it is trending up instead of
+    // dipping: if we are well past the opening range and never gave back
+    // DIP_BPS, waiting longer only costs upside. Two independent triggers.
+    const dipLevel = peak * (1 - DIP_BPS / 10_000);
+    const dipReady = peak > 0 && close <= dipLevel;
+    const trendingUp = bar >= TREND_BAR && close > firstClose;
+    const fallbackReady = bar >= FALLBACK_BAR;
+    const dipReadyAll = dipReady || trendingUp;
+    if (!dipReadyAll && !fallbackReady) return [];
+
     const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
-    const slice = even < byWeight ? even : byWeight;
-    if (slice === 0n || slice < BigInt(fees.min_notional_quote_units)) return [];
-    return priced.slice(0, n).map((symbol): BuyInput => ({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS }));
+    let slice = state.cash;
+    if (byWeight > 0n && byWeight < slice) slice = byWeight;
+    if (slice <= 0n || slice < BigInt(fees.min_notional_quote_units)) return [];
+
+    bought = true;
+    return [
+      { side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS } as OrderInput,
+    ];
   },
 });
